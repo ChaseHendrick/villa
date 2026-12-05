@@ -241,6 +241,23 @@ lasagna-prefill s3://vesuvius-challenge-open-data/PHerc0125/volumes/example.zarr
 CuPy remains an optional acceleration path and is not required for the
 preprocessing commands above.
 
+## Fitting a published volume
+
+`fit.py --input` takes the URL of a published `.lasagna.json` manifest as well as a local path:
+
+```bash
+python fit.py --input https://host/PHerc0139/lasagna/volume.lasagna.json ...
+python fit.py --input s3://bucket/PHerc0139/lasagna/volume.lasagna.json ...
+```
+
+- The manifest is read from its URL, and each relative path in it (the group Zarrs, `umbilicus_json`) is read from
+  beside the manifest, as the Lasagna dataset loader resolves them. No local copy or `lasagna-remote.json` is needed.
+- An absolute URL in the manifest is used as it is; a path with `..` is refused.
+- `s3://` uses `vc_reader`'s credentials (AWS profile or environment, anonymous for public buckets).
+- A remote manifest is read-only: anything that would save it raises.
+- `init_shell_dir` is not read from a URL; pass a local `--init-shell-dir` for shell-dir-crop init.
+- A local `--input` is read exactly as before.
+
 ## Apple-silicon Macs (MPS) and CPU-only machines
 
 The 3D fit runs on CUDA, on Apple-silicon GPUs and on the CPU. Pass `--device mps` or `--device cpu` to `fit.py`; for

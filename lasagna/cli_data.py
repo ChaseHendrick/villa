@@ -29,7 +29,9 @@ class DataConfig:
 
 def add_args(p: argparse.ArgumentParser) -> None:
 	g = p.add_argument_group("data")
-	g.add_argument("--input", default=None)
+	g.add_argument("--input", default=None,
+		help="The volume's .lasagna.json manifest: a local path, or an http(s):// or s3:// URL whose "
+			 "relative paths resolve beside it")
 	g.add_argument("--init-shell-dir", default=None,
 		help="Shell directory for shell-dir-crop init; overrides init_shell_dir in the input manifest")
 	g.add_argument("--device", default="cuda")

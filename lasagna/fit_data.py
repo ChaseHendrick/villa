@@ -93,6 +93,10 @@ def resolve_streaming_zarr_source(
 	"""
 
 	group_path = str(group.zarr_path)
+	if vol.remote:
+		# A manifest opened by its URL: each group is beside it, as the Lasagna
+		# dataset loader resolves it.
+		return StreamingZarrSource(vol.location(group_path), remote=True)
 	marker_path = vol.path.parent / "lasagna-remote.json"
 	if marker_path.is_file():
 		# A VC3D marker means the artifact is authoritative.  A copied .zarray
@@ -869,7 +873,7 @@ def load_single_channel(
 	if channel not in vol.all_channels():
 		raise ValueError(f"channel '{channel}' not in volume (available: {vol.all_channels()})")
 	group, ch_idx = vol.channel_group(channel)
-	zarr_path = str(vol.path.parent / group.zarr_path)
+	zarr_path = vol.location(group.zarr_path)
 	zsrc = open_zarr(zarr_path)
 	shape = tuple(int(v) for v in zsrc.shape)
 	Z_all, Y_all, X_all, is_3d = _validate_group_zarr_shape(
@@ -909,9 +913,17 @@ def _load_umbilicus_lookup(
 	z_step: float = 1000.0,
 ) -> tuple[torch.Tensor, torch.Tensor, float, float]:
 	"""Load umbilicus control points and a fixed-z xy lookup table."""
-	path = vol.umbilicus_abs_path()
+	if vol.remote:
+		if not vol.umbilicus_json:
+			vol.umbilicus_abs_path()  # raises the missing-key error
+		path = PurePosixPath(vol.location(vol.umbilicus_json))
+	else:
+		path = vol.umbilicus_abs_path()
 	try:
-		raw = json.loads(path.read_text(encoding="utf-8"))
+		raw = json.loads(
+			vol.read_relative_text(vol.umbilicus_json) if vol.remote
+			else path.read_text(encoding="utf-8")
+		)
 	except FileNotFoundError as exc:
 		raise ValueError(f"umbilicus_json not found: {path}") from exc
 	points_raw = raw.get("control_points")
@@ -1159,7 +1171,7 @@ def get_preprocessed_params(path: str) -> dict:
 			),
 			"source_to_base": s2b,
 			"init_shell_dir": (
-				str(vol.init_shell_dir_abs_path())
+				(vol.location(vol.init_shell_dir) if vol.remote else str(vol.init_shell_dir_abs_path()))
 				if vol.init_shell_dir
 				else None
 			),
@@ -1172,7 +1184,7 @@ def get_preprocessed_params(path: str) -> dict:
 	# This is a fallback only; modern manifests do not validate data at startup.
 	last_exc: Exception | None = None
 	for group_name, g in sorted(vol.groups.items(), key=lambda item: item[1].sd_fac):
-		zarr_path = str(vol.path.parent / g.zarr_path)
+		zarr_path = vol.location(g.zarr_path)
 		try:
 			zsrc = open_zarr(zarr_path)
 			shape = tuple(int(v) for v in zsrc.shape)
@@ -1233,7 +1245,7 @@ def load_3d(
 		4D (C,Z,Y,X) zarr arrays.
 		"""
 		group, ch_idx = vol.channel_group(name)
-		zarr_path = str(vol.path.parent / group.zarr_path)
+		zarr_path = vol.location(group.zarr_path)
 		zsrc = open_zarr(zarr_path)
 		shape = tuple(int(v) for v in zsrc.shape)
 		Z_all, Y_all, X_all, is_3d = _validate_group_zarr_shape(

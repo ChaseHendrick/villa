@@ -13,7 +13,8 @@ import shutil
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 
 LASAGNA_VOLUME_VERSION = 2
@@ -49,6 +50,55 @@ class ChannelGroup:
 		)
 
 
+REMOTE_SCHEMES = ("http", "https", "s3")
+
+
+def is_remote_location(location: str | os.PathLike[str]) -> bool:
+	"""Whether location is an http(s):// or s3:// URL rather than a local path."""
+	parsed = urlsplit(os.fspath(location))
+	return parsed.scheme in REMOTE_SCHEMES and bool(parsed.netloc)
+
+
+def join_remote_location(base_url: str, relative: str) -> str:
+	"""relative, a manifest-relative path, against the folder base_url names.
+
+	Each path segment is percent-encoded; ".." and "." are refused, as the
+	Lasagna dataset loader refuses them for remote keys. An absolute URL is
+	returned as it is.
+	"""
+	if is_remote_location(relative):
+		return relative
+	parts = [part for part in relative.replace("\\", "/").split("/") if part]
+	if not parts or relative.startswith("/") or any(part in (".", "..") for part in parts):
+		raise ValueError(f"manifest path {relative!r} is not a relative path below the manifest")
+	parsed = urlsplit(base_url)
+	path = parsed.path.rstrip("/") + "/" + "/".join(quote(part, safe="-._~") for part in parts)
+	return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
+
+
+def read_remote_text(url: str) -> str:
+	"""The text of the object at an http(s):// or s3:// URL."""
+	parsed = urlsplit(url)
+	if parsed.scheme == "s3":
+		from vc_reader.reader import ObjectStore
+
+		folder, _, name = url.rpartition("/")
+		data = ObjectStore(folder, auth="auto").read(unquote(name))
+		if data is None:
+			raise FileNotFoundError(f"remote object does not exist: {url}")
+		return bytes(data).decode("utf-8")
+	from urllib.error import HTTPError
+	from urllib.request import urlopen
+
+	try:
+		with urlopen(url, timeout=60) as response:
+			return response.read().decode("utf-8")
+	except HTTPError as exc:
+		if exc.code == 404:
+			raise FileNotFoundError(f"remote object does not exist: {url}") from exc
+		raise
+
+
 @dataclass
 class LasagnaVolume:
 	"""In-memory representation of a .lasagna.json manifest."""
@@ -65,6 +115,27 @@ class LasagnaVolume:
 	provenance_json: str = ""
 	extra_fields: dict = field(default_factory=dict)
 	validity_channel: str | None = None
+	# The manifest's URL when it was read from http(s):// or s3://; its
+	# relative paths then resolve against the URL's folder, and it is
+	# read-only.
+	remote_url: str = ""
+
+	@property
+	def remote(self) -> bool:
+		return bool(self.remote_url)
+
+	def location(self, relative: str | os.PathLike[str]) -> str:
+		"""A manifest-relative path (a group's Zarr, the umbilicus JSON) as a
+		local path string, or, for a remote manifest, as a URL beside it."""
+		if self.remote:
+			return join_remote_location(self.remote_url.rpartition("/")[0], os.fspath(relative))
+		return str(self.path.parent / relative)
+
+	def read_relative_text(self, relative: str) -> str:
+		"""The text of a manifest-relative file, local or remote."""
+		if self.remote:
+			return read_remote_text(self.location(relative))
+		return (self.path.parent / relative).read_text(encoding="utf-8")
 
 	@property
 	def base_directory(self) -> Path:
@@ -127,6 +198,8 @@ class LasagnaVolume:
 
 	def save(self, *, backup_existing: bool = False, backup_suffix: str | None = None) -> None:
 		"""Write JSON to self.path atomically."""
+		if self.remote:
+			raise ValueError(f"a remote Lasagna manifest is read-only: {self.remote_url}")
 		if self.version == 3:
 			self._save_compact()
 			return
@@ -187,7 +260,10 @@ class LasagnaVolume:
 
 	@staticmethod
 	def load(path: str | Path, *, require_umbilicus: bool = False) -> LasagnaVolume:
-		"""Load a .lasagna.json file. Raises on any problem."""
+		"""Load a .lasagna.json file, local or at an http(s):// or s3:// URL.
+		Raises on any problem."""
+		if is_remote_location(path):
+			return LasagnaVolume._load_remote(os.fspath(path), require_umbilicus=require_umbilicus)
 		p = Path(path)
 		compact = p.is_dir()
 		if not compact and not p.name.endswith(".lasagna.json"):
@@ -199,6 +275,11 @@ class LasagnaVolume:
 			 if compact else json.loads(p.read_text(encoding="utf-8")))
 		if compact:
 			LasagnaVolume.validate_compact(d)
+		return LasagnaVolume._from_dict(d, p, path=p.resolve(), require_umbilicus=require_umbilicus)
+
+	@staticmethod
+	def _from_dict(d: dict, p: object, *, path: Path, require_umbilicus: bool) -> LasagnaVolume:
+		# p names the manifest in errors; path is what the volume records.
 		known_fields = {
 			"version", "source_to_base", "grad_mag_encode_scale", "grad_mag_factor",
 			"groups", "umbilicus_json", "init_shell_dir", "crops", "base_shape_zyx",
@@ -235,7 +316,7 @@ class LasagnaVolume:
 		for name, gd in d.get("groups", {}).items():
 			groups[str(name)] = ChannelGroup.from_dict(gd)
 		return LasagnaVolume(
-			path=p.resolve(),
+			path=path,
 			version=version,
 			source_to_base=float(d.get("source_to_base", 1.0)),
 			crops=crops,
@@ -249,6 +330,21 @@ class LasagnaVolume:
 			extra_fields={key: value for key, value in d.items() if key not in known_fields},
 			validity_channel=d.get("validity_channel"),
 		)
+
+	@staticmethod
+	def _load_remote(url: str, *, require_umbilicus: bool) -> LasagnaVolume:
+		parsed = urlsplit(url)
+		name = PurePosixPath(unquote(parsed.path)).name
+		if not name.endswith(".lasagna.json"):
+			raise ValueError(
+				f"expected a .lasagna.json manifest URL, got: {url}\n"
+				"A remote Lasagna volume is opened by the URL of its .lasagna.json manifest."
+			)
+		url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+		staged = LasagnaVolume._from_dict(
+			json.loads(read_remote_text(url)), url, path=Path(name), require_umbilicus=require_umbilicus)
+		staged.remote_url = url
+		return staged
 
 	@staticmethod
 	def validate_compact(d: dict) -> None:
